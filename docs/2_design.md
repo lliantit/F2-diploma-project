@@ -211,7 +211,7 @@ C4Component
 
 ### Наскрізні потоки даних (Data Flows) та мережеві обмеження
 
-- **Data Flow 1 (`API-REQ-01`):** `Mobile Client` (`JSON <= 16 KB`) -> `Nginx` (`TLS 1.3`, `client_max_body_size 16k`, `60 req/min`) -> `JWT Auth & RBAC Guard` (`RS256`, `OPERATOR`, `club_id`) -> `Pydantic v2` -> перевірка `|det(H)| >= 1e-9` -> атомарний `findOneAndUpdate` (`MongoDB.matches`) -> `XADD HOMOGRAPHY_UPDATED` (`Redis Streams`) -> гаряче оновлення `CV Engine` + `HTTP 200 OK`.
+- **Data Flow 1 (`API-REQ-01`):** `Mobile Client` (`JSON <= 16 KB`) -> `Nginx` (`TLS 1.3`, `client_max_body_size 16k`, `60 req/min`) -> `JWT Auth & RBAC Guard` (`RS256`, `OPERATOR`, `club_id`) -> `Pydantic v2` -> перевірка `abs(det(H)) >= 1e-9` -> атомарний `findOneAndUpdate` (`MongoDB.matches`) -> `XADD HOMOGRAPHY_UPDATED` (`Redis Streams`) -> гаряче оновлення `CV Engine` + `HTTP 200 OK`.
 - **Data Flow 2 (`API-REQ-02` + `API-WS-01`):** `SQLite` (`idx_offline_sync`) -> `SyncWorker` (`JSON <= 1 MB`, `1..500` записів) -> `Nginx` (`client_max_body_size 1m`) -> `Offline Sync Service` (дедуплікація за `{event_uuid: 1}`) -> `MongoDB.tactical_events` + `HTTP 200 OK` -> фоновий `Tactical LLM Orchestrator` (60 с вікно `telemetry_frames` -> `Ollama`, `Timeout 5000 мс`) -> `MongoDB.tactical_recommendations` -> розсилка `WSS` (`API-WS-01`, `p95 <= 100 мс`).
 - **Мережеві інваріанти:** `Max Body Size` (`16 KB` / `1 MB` -> `HTTP 413`), примусова пагінація (`limit 1..100`, `offset >= 0`), суворий `CORS` (`https://edge.tactical-dss.local`, без `*`), `Rate Limiting` (`60 req/min`, `HTTP 429` + `Retry-After`) та повна заборона `JWT` у Query-параметрах URL.
 
@@ -236,7 +236,7 @@ C4Component
 | 1 | Оператор підтверджує 4 опорні точки й габарити поля (`field_length_m`, `field_width_m`). | `Mobile Client` обчислює масив `Float64[9]` і надсилає `HTTPS PUT /api/v1/matches/{match_id}/homography` із `Bearer <JWT>` і полем `version`. |
 | 2 | Очікує підтвердження операції. | `Nginx` термінує `TLS 1.3`, перевіряє `client_max_body_size 16k` та `Rate Limiting (60 req/min)` і проксіює запит. |
 | 3 | — | `JWT Auth & RBAC Guard` перевіряє `RS256`, `exp`, роль `OPERATOR` і `club_id`; `Pydantic v2` валідує `HomographyUpdateRequest` (`extra="forbid"`). |
-| 4 | — | Сервіс перевіряє `|det(H)| >= 1e-9` та виконує атомарний `findOneAndUpdate({match_id, version: req.version, deleted_at: null}, {$set: {...}, $inc: {version: 1}})` у `MongoDB.matches`. |
+| 4 | — | Сервіс перевіряє `abs(det(H)) >= 1e-9` та виконує атомарний `findOneAndUpdate({match_id, version: req.version, deleted_at: null}, {$set: {...}, $inc: {version: 1}})` у `MongoDB.matches`. |
 | 5 | — | `Core Backend API` публікує `HOMOGRAPHY_UPDATED` у `Redis Streams` (`XADD`) для `CV Engine` і оновлює метрику `Prometheus`. |
 | 6 | Оператор бачить оновлену сітку на 2D-радарі. | Сервер повертає `HTTP 200 OK` (`HomographyUpdateResponse`); клієнт оновлює `version` у `SQLite.local_matches`. |
 
