@@ -1,8 +1,45 @@
-# Розділ 2. Проєктування архітектури системи
+# РОЗДІЛ 2. ОБҐРУНТУВАННЯ АРХІТЕКТУРНИХ РІШЕНЬ ТА ПРОЄКТУВАННЯ СИСТЕМИ
 
-## 2.1. Контекстне та контейнерне моделювання системи (C4 Model)
+## 2.1. Обґрунтування архітектурного стилю та патернів проєктування
 
-### <a id="diagram-level1"></a>Діаграма системного контексту (C4 Level 1 — System Context)
+### Глобальний архітектурний стиль (Макрорівень)
+
+Архітектурний каркас системи підтримки тактичних рішень (Tactical DSS) побудовано на поєднанні **подієво-керованої контейнерної архітектури на периферійному вузлі (Edge Event-Driven Container Architecture)** та стратегії **Offline-First** на стороні мобільного клієнта. Вибір саме такого гібридного макро-стилю зумовлений конфліктом між високочастотним відеопотоком комп'ютерного зору та високою затримкою генерації локальної великої мовної моделі за жорстких апаратних обмежень (`VRAM <= 8 ГБ`, відсутність зовнішнього інтернет-каналу).
+
+Альтернативні макро-стилі не задовольняють вимоги специфікації [SRS](./srs.md):
+
+- **Класичний синхронний моноліт** об'єднує конвеєр `OpenCV` + `YOLOv8`, REST/WebSocket-сервер і виклики `Ollama` в одному процесі. За таких умов тривалість інференсу LLM (до 5000 мс) або блокуючі операції запису в БД спричиняють вичерпання пулу потоків і гарантовану втрату кадрів відеопотоку, що порушує `SRS-NFR-PERF-01` (`>= 25–30 FPS`, `p95 CV Latency <= 45 мс`) та `SRS-NFR-PERF-03` (`0 dropped frames`).
+- **Повноцінна розподілена мікросервісна архітектура з оркестрацією Kubernetes та Apache Kafka** створює надлишковий інфраструктурний overhead: лише JVM-вузол `Kafka` потребує 1.5–2 ГБ `RAM`, а додаткові мережеві хопи й серіалізація між десятком дрібних сервісів ускладнюють деплой на одному портативному Edge-вузлі та погіршують бюджет затримки `p95 WebSocket Latency <= 100 мс`.
+
+Натомість спроєктована контейнерна декомпозиція (C4 Level 2) розділяє систему на 6 ізольованих серверних контейнерів у локальній Docker-мережі (`Nginx`, `CV Engine Service`, `Redis Streams`, `Core Backend API`, `Ollama`, `MongoDB 7.0`) та 2 клієнтські контейнери (`Mobile Client`, `SQLite / Room`):
+
+- **Фізична ізоляція потоків (Decoupled Telemetry):** впровадження легкового брокера `Redis Streams` (`~30–60 МБ RAM`, `p95 < 2 мс`, зафіксовано в [ADR-001](./adr/0001-choice-of-technology.md)) розриває синхронну залежність між `CV Engine` та `Core Backend API` із нульовою втратою кадрів (`0 dropped frames`).
+- **Асинхронний ввід-вивід і масштабованість:** ядро `Core Backend API` (`Python 3.13`, `FastAPI`, `asyncio`, `Uvicorn`) обробляє потокові запити на основі неблокуючого циклу подій (Event Loop), забезпечуючи `>= 300 RPS` (`SRS-NFR-PERF-02`) та `>= 50` одночасних `WSS`-сесій (`SRS-NFR-SCAL-01`).
+- **Автономність та FinOps-ефективність:** виконання `YOLOv8` і 4-bit квантизованої LLM (`Ollama`, `GGUF`) локально на Edge-вузлі усуває залежність від інтернету та змінні хмарні витрати (`FinOps = 0 USD/міс`).
+
+### Патерни проєктування мікрорівня (Рівень коду)
+
+Внутрішню будову контейнера `Core Backend API` (C4 Level 3) організовано за принципами **Clean Architecture** та **SOLID**:
+
+- **Полегшений CQRS (Logical Command/Query Segregation):** розділено потік високочастотного запису 30 FPS із `Redis Streams` у Time-Series колекцію `telemetry_frames` та потік аналітичних вибірок 60-секундного вікна по індексу `{match_id: 1, timestamp: -1}` без розгортання другої БД.
+- **Repository та Dependency Inversion (DI):** доменні сервіси залежать виключно від абстрактних контрактів `ITelemetryRepository` та `ILLMClient`, а не від драйверів `Motor Async` чи `HTTPX`.
+- **Observer (In-Process Event Dispatch):** ізолює доменні сервіси від деталей керування сокетами у `WebSocket Connection Hub`.
+- **Circuit Breaker та Timeout Guard:** реалізований в `Ollama Async Client` (`Timeout_Ms := 5000`, поріг 3 відмови -> `OPEN` на 30 с), перемикаючи деградовану LLM у статус `FALLBACK_TIMEOUT`.
+- **Optimistic Locking та Idempotency Key:** контроль версії `version` (`HTTP 409 Conflict`) при оновленні гомографії та унікальний ключ `event_uuid (UUID v4)` для дедуплікації офлайн-подій.
+
+### Аналіз архітектурних ризиків та механізми їх компенсації
+
+- **Single Point of Failure (SPOF):** компенсується `restart: unless-stopped` у `Docker Compose` (`>= 99.5%`), реконектом із `exponential backoff`, бекапами `mongodump` (`RPO <= 15 хв`) та буферизацією у `SQLite` (`<= 3 с` ресинхронізації).
+- **Eventual Consistency при розриві Wi-Fi:** компенсується FIFO-чергою `idx_offline_sync` та ідемпотентним ендпоінтом `POST /api/v1/matches/{match_id}/events/sync`.
+- **Конкуренція за GPU VRAM (`YOLOv8` vs `Ollama`):** компенсується 4-bit квантизацією `GGUF`, лімітом `VRAM <= 8 ГБ` (`SRS-NFR-INFRA-01`) та моніторингом `Prometheus` кожні 5 с.
+
+Повне обґрунтування вибору брокера подій зафіксовано в [ADR-001](./adr/0001-choice-of-technology.md).
+
+---
+
+## 2.2. Контекстне та контейнерне моделювання системи (C4 Model: Levels 1–2)
+
+### Діаграма системного контексту (C4 Level 1)
 
 ```mermaid
 C4Context
@@ -22,63 +59,53 @@ C4Context
     Rel(tactical_sys, monitoring, "Експортує метрики Latency, FPS та VRAM", "HTTP / OpenMetrics (5s)")
 ```
 
-**Технічний опис та трасування рівня System Context:**
-- **Оптичний сенсор (`System_Ext`)** передає відеопотік 1080p/30 FPS через `RTSP / H.264` або `File I/O` на вхід системи, реалізуючи вимогу захоплення відео [SRS-FUN-01](./srs.md#srs-fun-01).
-- **Оператор-аналітик (`Person`)** виконує калібрування гомографії та ручну фіксацію ігрових подій через захищений канал `HTTPS / REST API` (`JWT`) відповідно до [SRS-FUN-04](./srs.md#srs-fun-04) та [SRS-FUN-08](./srs.md#srs-fun-08).
-- **Тренерський штаб (`Person`)** отримує оновлення 2D-радара та тактичні поради через `WSS / WebSockets` відповідно до [SRS-FUN-06](./srs.md#srs-fun-06) та [SRS-FUN-09](./srs.md#srs-fun-09).
-- **Observability Stack (`System_Ext`)** збирає метрики продуктивності й ресурсів через `HTTP / OpenMetrics` кожні 5 секунд відповідно до [SRS-NFR-INFRA-01](./srs.md#srs-nfr-infra-01).
-
----
-
-### <a id="diagram-level2"></a>Контейнерна діаграма (C4 Level 2 — Container Diagram)
+### Діаграма контейнерів (C4 Level 2)
 
 ```mermaid
 C4Container
-    title Container Diagram (C4 Level 2) - Tactical Decision Support System
+    title Container Diagram (C4 Level 2) - Tactical DSS (Edge Platform)
 
-    Person(operator, "Оператор-аналітик", "Калібрування поля та ручні маркери")
-    Person(coach, "Тренерський штаб", "Моніторинг 2D-радара та рекомендацій")
+    Person(operator, "Оператор-аналітик", "Калібрування гомографії та ручні тригери")
+    Person(coach, "Тренерський штаб", "Перегляд 2D-радара та тактичних рекомендацій")
+    System_Ext(camera, "Оптичний сенсор", "IP-камера 1080p / 30 FPS")
+    System_Ext(monitoring, "Observability Stack", "Prometheus + Grafana")
 
-    System_Ext(camera, "Оптичний сенсор", "IP-камера 1080p 30 FPS")
-    System_Ext(monitoring, "Prometheus & Grafana", "Збір і візуалізація метрик")
-
-    System_Boundary(edge_node, "Tactical DSS (Edge Computing Node / Docker + Android)") {
-        Container(android_app, "Mobile Client", "Kotlin, Jetpack Compose", "2D-радар поля, стрічка порад та Offline-First інтерфейс")
-        ContainerDb(sqlite_db, "Local Buffer DB", "SQLite / Room", "Локальне буферизування подій при розриві Wi-Fi")
-        Container(gateway, "Reverse Proxy & Gateway", "Nginx", "Термінація TLS 1.3, проксіювання HTTPS/WSS, Rate Limiting")
-        Container(cv_engine, "CV Engine Service", "Python 3.13, OpenCV, YOLOv8", "Захоплення кадрів, детекція об'єктів, Track ID, гомографія")
-        ContainerQueue(event_bus, "Event Broker", "Redis Streams", "Асинхронна буферизація телеметрії та черг тригерів (Decoupled Telemetry)")
-        Container(backend_api, "Core Backend API", "Python 3.13, FastAPI, asyncio", "Автентифікація JWT/RBAC, CQRS, WebSocket Hub, оркестрація LLM")
-        Container(ollama_llm, "Local LLM Server", "Ollama (4-bit GGUF)", "Локальний фоновий інференс тактичних рекомендацій")
-        ContainerDb(mongo_db, "Telemetry Database", "MongoDB", "Асинхронне зберігання часових рядів координат і тактичних подій")
+    System_Boundary(client_device, "Android Mobile Device (Offline-First)") {
+        Container(mobile_app, "Mobile Client", "Kotlin, Jetpack Compose", "2D-радар реального часу, панель маркерів, калібрування")
+        ContainerDb(sqlite_db, "Local Offline Storage", "SQLite / Room (3NF)", "Офлайн-черга подій (FIFO) та кеш рекомендацій")
     }
 
-    Rel(operator, android_app, "Керує калібруванням і фіксує події", "Android UI")
-    Rel(coach, android_app, "Переглядає 2D-радар та рекомендації", "Android UI")
-    Rel(android_app, sqlite_db, "Зберігає офлайн-події локально", "SQL / Room API")
-    Rel(android_app, gateway, "Отримує телеметрію та надсилає команди", "HTTPS / REST + WSS (TLS 1.3, JWT)")
-    Rel(gateway, backend_api, "Маршрутизує валідований трафік", "HTTP/1.1 + WS (Docker Internal Network)")
-    Rel(camera, cv_engine, "Передає відеопотік", "RTSP / H.264 або File I/O")
-    Rel(cv_engine, event_bus, "Публікує 2D-координати та аномалії", "TCP / RESP3 (Redis Streams)")
-    Rel(backend_api, event_bus, "Споживає потоки телеметрії та тригерів", "TCP / RESP3 (Async)")
-    Rel(backend_api, mongo_db, "Записує телеметрію та читає історію", "TCP / MongoDB Wire Protocol (Motor)")
-    Rel(backend_api, ollama_llm, "Надсилає JSON-контекст у фоновому режимі", "HTTP / REST JSON (Docker Internal Network)")
-    Rel(monitoring, backend_api, "Опитує системні метрики", "HTTP / OpenMetrics (/metrics)")
-```
+    System_Boundary(edge_node, "Edge Server Node (Docker Compose Local Network)") {
+        Container(nginx_gw, "Reverse Proxy & Gateway", "Nginx", "Термінація TLS 1.3, Rate Limiting (60 req/min), Max Body Size, CORS")
+        Container(cv_engine, "CV Engine Service", "Python 3.13, OpenCV, YOLOv8", "Детекція гравців/м'яча (30 FPS), проєкція гомографії, анонімізація Track ID")
+        ContainerQueue(redis_bus, "Event Broker", "Redis Streams", "Decoupled Telemetry (XADD MAXLEN ~ 10000, Consumer Groups)")
+        Container(core_api, "Core Backend API", "Python 3.13, FastAPI, asyncio", "REST API, WebSocket Hub, легкий CQRS, Offline Sync, LLM Orchestrator")
+        Container(ollama_llm, "Local LLM Server", "Ollama (4-bit GGUF)", "Локальна генерація тактичних рекомендацій (TTFT <= 800 мс)")
+        ContainerDb(mongo_db, "Telemetry Database", "MongoDB 7.0", "Time-Series кадри, матчі, події та рекомендації")
+    }
 
-**Технічний опис контейнерів та наскрізне трасування вимог:**
-- **Mobile Client (`Kotlin`, `Jetpack Compose`) та Local Buffer DB (`SQLite / Room`):** реалізують 2D-радар тренера [SRS-FUN-09](./srs.md#srs-fun-09) і стратегію `Offline-First` [SRS-FUN-10](./srs.md#srs-fun-10) із ресинхронізацією до 3 с [SRS-NFR-REL-01](./srs.md#srs-nfr-rel-01).
-- **Reverse Proxy & Gateway (`Nginx`):** забезпечує термінацію `TLS 1.3` та `Rate Limiting` (до 60 req/min) для виконання вимог безпеки [SRS-NFR-SEC-01](./srs.md#srs-nfr-sec-01).
-- **CV Engine Service (`Python 3.13`, `OpenCV`, `YOLOv8`):** виконує локальне захоплення, детекцію, знеособлений трекінг і гомографію відповідно до [SRS-FUN-01](./srs.md#srs-fun-01), [SRS-FUN-02](./srs.md#srs-fun-02), [SRS-FUN-03](./srs.md#srs-fun-03), [SRS-FUN-04](./srs.md#srs-fun-04), [SRS-NFR-PERF-01](./srs.md#srs-nfr-perf-01) та комплаєнсу GDPR [SRS-NFR-SEC-02](./srs.md#srs-nfr-sec-02).
-- **Event Broker (`Redis Streams`):** фізично реалізує ізоляцію потоків `Decoupled Telemetry` (`0 dropped frames`) за вимогою [SRS-NFR-PERF-03](./srs.md#srs-nfr-perf-03) та обґрунтований у рішенні [ADR-001](./adr/0001-choice-of-technology.md).
-- **Core Backend API (`FastAPI`, `asyncio`):** забезпечує асинхронний запис телеметрії [SRS-FUN-05](./srs.md#srs-fun-05), трансляцію `WSS` [SRS-FUN-06](./srs.md#srs-fun-06), оркестрацію LLM [SRS-FUN-07](./srs.md#srs-fun-07), контроль доступу `JWT / RBAC` [SRS-FUN-08](./srs.md#srs-fun-08) та масштабованість від 50 сесій [SRS-NFR-SCAL-01](./srs.md#srs-nfr-scal-01).
-- **Local LLM Server (`Ollama`, 4-bit GGUF) та Telemetry Database (`MongoDB`):** забезпечують локальний синтез рекомендацій у межах `VRAM <= 8 ГБ` [SRS-NFR-INFRA-01](./srs.md#srs-nfr-infra-01) та зберігання часових рядів із пропускною здатністю від 300 RPS [SRS-NFR-PERF-02](./srs.md#srs-nfr-perf-02).
+    Rel(operator, mobile_app, "Взаємодіє через UI", "Android Touch UI")
+    Rel(coach, mobile_app, "Переглядає 2D-радар і поради", "Android Touch UI")
+    Rel(mobile_app, sqlite_db, "Буферизує події та кешує поради", "Room / SQLite JDBC")
+    Rel(mobile_app, nginx_gw, "Виконує REST-запити та підписку на стрім", "HTTPS (TLS 1.3) + WSS (JWT RS256)")
+    Rel(nginx_gw, core_api, "Проксіює авторизований трафік", "HTTP/1.1 + WS")
+
+    Rel(camera, cv_engine, "Подає відеопотік", "RTSP / H.264 або File I/O")
+    Rel(cv_engine, redis_bus, "Публікує 2D-координати та аномалії", "TCP / RESP3 (XADD)")
+    Rel(redis_bus, core_api, "Доставляє потік телеметрії", "TCP / RESP3 (Consumer Groups)")
+    Rel(core_api, redis_bus, "Публікує оновлення гомографії", "TCP / RESP3 (HOMOGRAPHY_UPDATED)")
+    Rel(core_api, mongo_db, "Зберігає й читає телеметрію, події, поради", "TCP / Motor Async")
+    Rel(core_api, ollama_llm, "Асинхронно запитує тактичну пораду", "HTTP / REST JSON (Timeout 5s)")
+
+    Rel(monitoring, core_api, "Збирає метрики API, WS, LLM", "HTTP / OpenMetrics (/metrics, 5s)")
+    Rel(monitoring, cv_engine, "Збирає метрики FPS, CV Latency, VRAM", "HTTP / OpenMetrics (5s)")
+```
 
 ---
 
-## 2.2. Компонентне моделювання критичного сервісу системи
+## 2.3. Компонентне моделювання та опис серверного ядра (C4 Model: Level 3)
 
-### <a id="diagram-level3"></a>Діаграма компонентів (C4 Level 3 — Component Diagram: `Core Backend API`)
+### Діаграма компонентів (`Core Backend API`)
 
 ```mermaid
 C4Component
@@ -134,23 +161,115 @@ C4Component
     Rel(prometheus, metrics_exp, "Збирає телеметрію сервісу", "HTTP / OpenMetrics (/metrics)")
 ```
 
-**Технічний опис компонентів та трасування в архітектуру коду (`Clean Architecture`):**
-- **Global Error Handler (`FastAPI Exception Middleware`), JWT Auth & RBAC Guard (`PyJWT`) та DTO Validation Layer (`Pydantic v2`):** формують захисний вхідний шар сервісу, що реалізує автентифікацію та RBAC за [SRS-FUN-08](./srs.md#srs-fun-08) і комплаєнс безпеки [SRS-NFR-SEC-01](./srs.md#srs-nfr-sec-01).
-- **Redis Stream Consumer (`Async Background Worker`):** неблокуюче споживає потік координат із `Redis Streams`, що базується на рішенні [ADR-001](./adr/0001-choice-of-technology.md) та забезпечує ізоляцію відеоконвеєра [SRS-NFR-PERF-03](./srs.md#srs-nfr-perf-03).
-- **Telemetry CQRS Service та WebSocket Connection Hub (`Observer`):** реалізують розділення потоків запису й читання телеметрії [SRS-FUN-05](./srs.md#srs-fun-05) та дуплексну розсилку 2D-координат [SRS-FUN-06](./srs.md#srs-fun-06) із дотриманням лімітів [SRS-NFR-PERF-02](./srs.md#srs-nfr-perf-02) та [SRS-NFR-SCAL-01](./srs.md#srs-nfr-scal-01).
-- **Tactical LLM Orchestrator та Ollama Async Client (`ILLMClient`, `Circuit Breaker`):** через інверсію залежностей (DI) запускають асинхронний фоновий інференс локальної LLM відповідно до [SRS-FUN-07](./srs.md#srs-fun-07) і часових лімітів [SRS-NFR-PERF-03](./srs.md#srs-nfr-perf-03).
-- **Offline Sync Service та MongoDB Telemetry Repository (`ITelemetryRepository`, `Motor Async`):** забезпечують ідемпотентне злиття офлайн-подій із Android `SQLite` за [SRS-FUN-10](./srs.md#srs-fun-10) та [SRS-NFR-REL-01](./srs.md#srs-nfr-rel-01) без прямого доступу контролерів до БД.
-- **Observability Exporter (`Prometheus Client`):** експортує внутрішні метрики сервісу на `/metrics` для реалізації моніторингу за [SRS-NFR-INFRA-01](./srs.md#srs-nfr-infra-01).
+### Текстова експлікація взаємодії рівнів серверного ядра
 
-## 2.3. Затверджені архітектурні рішення (ADR)
+Внутрішню будову `Core Backend API` розділено на три ізольовані шари за правилом односпрямованих залежностей **Clean Architecture**:
 
-- [ADR-001: Вибір брокера повідомлень для реалізації патерну Decoupled Telemetry на Edge-вузлі](./adr/0001-choice-of-technology.md) (Статус: `Approved`)
+- **Inbound Layer:** `Global Error Handler` (перехоплення винятків і маскування `stack trace` у `RFC 7807`), `JWT Auth & RBAC Guard` (верифікація `RS256`, `exp`, `role`, `club_id`), `DTO Validation Layer` (`Pydantic v2`), `REST API Controllers`, `WebSocket Connection Hub`, `Redis Stream Consumer` та `Observability Exporter` (`/metrics`).
+- **Core Layer:** `Telemetry CQRS Service` (розділення запису 30 FPS та пагінованих читань), `Tactical LLM Orchestrator` (вибірка 60-секундного вікна, таймаут `5000 мс`, `Circuit Breaker`), `Offline Sync Service` (ідемпотентна дедуплікація `1..500` подій за `event_uuid`).
+- **Outbound Layer:** `MongoDB Telemetry Repository` (`Motor Async`, реалізує `ITelemetryRepository`) та `Ollama Async Client` (`HTTPX Async`, реалізує `ILLMClient`).
 
 ---
 
-## 2.4. Проєктування та моделювання баз даних
+## 2.4. Контур безпеки програмного рішення (Application Security)
 
-Шар збереження даних (Data Layer) деталізує сховища `MongoDB 7.0` та `SQLite / Room` із контейнерної діаграми [C4 Level 2](#diagram-level2) відповідно до вимог [SRS-FUN-05](./srs.md#srs-fun-05), [SRS-FUN-10](./srs.md#srs-fun-10), [SRS-NFR-PERF-02](./srs.md#srs-nfr-perf-02) та комплаєнсу GDPR [SRS-NFR-SEC-02](./srs.md#srs-nfr-sec-02).
+Підсистему безпеки спроєктовано за стандартами **OWASP Top 10** та **OWASP API Security Top 10 (2023)** відповідно до [SRS-NFR-SEC-01](./srs.md) та [SRS-NFR-SEC-02](./srs.md).
+
+### Матриця інженерних засобів захисту (AppSec Controls)
+
+| Вектор атаки (OWASP) | Уразливий контур | Інженерний механізм захисту | Параметри та бібліотеки реалізації |
+| :--- | :--- | :--- | :--- |
+| **Broken Authentication (`API2:2023`)** | Автентифікація (`users`) | Хешування **`Argon2id`** із унікальною сіллю; асиметричні токени **`JWT (RS256)`** | `argon2-cffi` (`64 МБ`, `t=3`, `p=4`, `salt=16 B`); `PyJWT` (`RSA 2048-bit`, `Access TTL = 15 хв`, `Refresh TTL = 8 год`) |
+| **BOLA / IDOR (`API1:2023`)** | `/matches/{match_id}/*`, `WSS` | Перевірка належності `match_id` до `club_id` суб'єкта в сервісному шарі; заборона `operator_id` у тілі запиту | Контекст `sub`, `role`, `club_id` витягується лише з підписаного `JWT`; фільтр `{match_id, club_id, deleted_at: null}` |
+| **BFLA (`API5:2023`)** | Ролі `OPERATOR` та `COACH` | Декларативні `RBAC`-гарди (`FastAPI Depends`), принцип Deny-by-Default | Мутуючі `PUT /homography` та `POST /events/sync` доступні лише `OPERATOR`; для `COACH` — `HTTP 403 Forbidden` |
+| **Mass Assignment (`API3:2023`)** | `REST API Controllers` | Ізоляція DTO від моделей БД і заборона неоголошених полів | `Pydantic v2`: `ConfigDict(extra="forbid", strict=True)` |
+| **NoSQL Injection (`A03:2021`)** | `MongoDB Telemetry Repository` | Параметризовані BSON-запити, сувора типізація `UUID4` / `Enum`, заборона `$where` | `Motor` + `Pydantic v2` (`pattern: ^[A-Z0-9_]{2,32}$`); об'єкти з `$ne`/`$gt` відхиляються (`HTTP 400`) |
+| **Brute-Force / DoS (`API4:2023`)** | `Nginx`, логін, `/events/sync` | Дворівневий `Rate Limiting`, `Max Body Size`, примусова пагінація | `Nginx`: `60 req/min`, `16 KB` / `1 MB` (`HTTP 413`); логін у `Redis`: `5 спроб / 15 хв` (`HTTP 429` + `Retry-After`) |
+| **Sensitive Data & GDPR (`API9:2023`)** | `WSS`, `/metrics`, `CV Engine` | Заборона `JWT` у Query URL; блокування `/metrics` на `Nginx`; знеособлення гравців | `TLS 1.3`, зберігання лише `track_id` без біометрії, приховування `stack trace` у `Global Error Handler` |
+
+### Захист клієнтських сесій, Audit Logging та DevSecOps
+
+- **Android Keystore (`AES-256-GCM`):** токени в `Mobile Client` зберігаються виключно в `EncryptedSharedPreferences` із `Certificate Pinning` локального сертифіката `Nginx`.
+- **Security Audit Logging (`structlog`):** структуроване JSON-логування подій автентифікації, відмов `403`/`409`/`429` і змін гомографії з маскуванням секретів (`[REDACTED]`).
+- **Supply Chain & Secrets:** ізоляція секретів через **Docker Secrets** (`/run/secrets/`, `0400`); сканування залежностей і коду в CI/CD (`pip-audit`, `Bandit`, `Trivy`, `Gitleaks`).
+
+---
+
+## 2.5. Специфікація міжсервісних контрактів та топологія API-маршрутів
+
+Повну специфікацію RESTful-інтерфейсу у стандарті **OpenAPI 3.0.3 (YAML)** зафіксовано у файлі [openapi.yaml](./api/openapi.yaml).
+
+### Карта інтерфейсних маршрутів системи
+
+| ID маршруту | Метод / Протокол | Топологічний шлях (URI) | Вхідні параметри / Payload | Призначення та Контейнер-обробник |
+| :--- | :--- | :--- | :--- | :--- |
+| `API-REQ-01` | `PUT` (HTTPS / REST) | `/api/v1/matches/{match_id}/homography` | Path: `match_id` (`UUID v4`); Header: `Authorization: Bearer <JWT>`; Body (`<= 16 KB`): `homography_matrix` (`Float64[9]`), `field_length_m` (`90..120`), `field_width_m` (`45..90`), `version` (`Int32 >= 1`) | Оновлення матриці гомографії з оптимістичним блокуванням (`HTTP 409`, роль `OPERATOR`). Обробник: `Nginx` -> `Core Backend API` -> `MongoDB` / `Redis Streams` |
+| `API-REQ-02` | `POST` (HTTPS / REST) | `/api/v1/matches/{match_id}/events/sync` | Path: `match_id` (`UUID v4`); Header: `Authorization: Bearer <JWT>`; Body (`<= 1 MB`): `events` (`Array[1..500]` об'єктів `OfflineEventItem`) | Ідемпотентна синхронізація офлайн-подій із `SQLite` та запуск `Ollama`. Обробник: `Nginx` -> `Core Backend API` (`Offline Sync Service`) -> `MongoDB` |
+| `API-REQ-03` | `GET` (HTTPS / REST) | `/api/v1/matches/{match_id}/recommendations` | Path: `match_id` (`UUID v4`); Header: `Authorization: Bearer <JWT>`; Query: `status` (optional), `limit` (`1..100`, default `20`), `offset` (`>= 0`, default `0`) | Пагінована стрічка рекомендацій LLM (`OPERATOR` / `COACH`). Обробник: `Nginx` -> `Core Backend API` (`Telemetry CQRS Service`) -> `MongoDB` |
+| `API-WS-01` | `WSS` (WebSocket / TLS 1.3) | `/ws/v1/matches/{match_id}/stream` | Path: `match_id` (`UUID v4`); Handshake Header: `Authorization: Bearer <JWT>`; Outbound Frame (`<= 8 KB`, 25–30 Гц) | Дуплексна трансляція 2D-радара та порад (`>= 50` сесій). Обробник: `Nginx` -> `Core Backend API` (`WebSocket Connection Hub`) |
+| `API-OBS-01` | `GET` (HTTP Internal) | `/metrics` | Без параметрів; доступ лише в Docker-мережі `172.20.0.0/16` (заблоковано на `Nginx`) | Експорт метрик `CV Latency`, `API RPS`, `LLM TTFT`, `VRAM` (5 с). Обробник: `Core Backend API` -> `Prometheus` |
+
+### Наскрізні потоки даних (Data Flows) та мережеві обмеження
+
+- **Data Flow 1 (`API-REQ-01`):** `Mobile Client` (`JSON <= 16 KB`) -> `Nginx` (`TLS 1.3`, `client_max_body_size 16k`, `60 req/min`) -> `JWT Auth & RBAC Guard` (`RS256`, `OPERATOR`, `club_id`) -> `Pydantic v2` -> перевірка `|det(H)| >= 1e-9` -> атомарний `findOneAndUpdate` (`MongoDB.matches`) -> `XADD HOMOGRAPHY_UPDATED` (`Redis Streams`) -> гаряче оновлення `CV Engine` + `HTTP 200 OK`.
+- **Data Flow 2 (`API-REQ-02` + `API-WS-01`):** `SQLite` (`idx_offline_sync`) -> `SyncWorker` (`JSON <= 1 MB`, `1..500` записів) -> `Nginx` (`client_max_body_size 1m`) -> `Offline Sync Service` (дедуплікація за `{event_uuid: 1}`) -> `MongoDB.tactical_events` + `HTTP 200 OK` -> фоновий `Tactical LLM Orchestrator` (60 с вікно `telemetry_frames` -> `Ollama`, `Timeout 5000 мс`) -> `MongoDB.tactical_recommendations` -> розсилка `WSS` (`API-WS-01`, `p95 <= 100 мс`).
+- **Мережеві інваріанти:** `Max Body Size` (`16 KB` / `1 MB` -> `HTTP 413`), примусова пагінація (`limit 1..100`, `offset >= 0`), суворий `CORS` (`https://edge.tactical-dss.local`, без `*`), `Rate Limiting` (`60 req/min`, `HTTP 429` + `Retry-After`) та повна заборона `JWT` у Query-параметрах URL.
+
+---
+
+## 2.6. Моделювання користувацького досвіду та транзакційних сценаріїв (Use Cases)
+
+### Графічна діаграма прецедентів (UML Use Case Diagram — StarUML)
+
+Діаграму прецедентів спроєктовано в CASE-інструменті StarUML (`docs/assets/use_case_tactical_dss.png`) із чіткими межами системи `Tactical DSS (Edge Platform)`, ієрархією ролей (`Generalization`), обов'язковою авторизацією (`<<include>>`) та обробкою конфліктів і збоїв (`<<extend>>`).
+
+![UML Use Case Diagram - Tactical DSS](./assets/use_case_tactical_dss.png)
+
+### Специфікація UC-01: Калібрувати матрицю гомографії футбольного поля
+
+- **Первинний Актор:** Оператор-аналітик (`OPERATOR`) | **Вторинні Актори:** `CV Engine Service`, `Prometheus`
+- **Preconditions (Продуктові):** активний `JWT RS256` (`OPERATOR`), відкрито екран калібрування матчу (`SCHEDULED`/`LIVE`), розставлено 4 опорні точки та введено габарити поля.
+- **Preconditions (Технічні):** активні локальний Wi-Fi, `Nginx (TLS 1.3)`, `Core Backend API (/health = 200)`, документ у `MongoDB.matches` (`deleted_at = null`), `Redis Streams` та `CV Engine`.
+
+| Крок | Дія Актора | Реакція та відповідь системи |
+| :--- | :--- | :--- |
+| 1 | Оператор підтверджує 4 опорні точки й габарити поля (`field_length_m`, `field_width_m`). | `Mobile Client` обчислює масив `Float64[9]` і надсилає `HTTPS PUT /api/v1/matches/{match_id}/homography` із `Bearer <JWT>` і полем `version`. |
+| 2 | Очікує підтвердження операції. | `Nginx` термінує `TLS 1.3`, перевіряє `client_max_body_size 16k` та `Rate Limiting (60 req/min)` і проксіює запит. |
+| 3 | — | `JWT Auth & RBAC Guard` перевіряє `RS256`, `exp`, роль `OPERATOR` і `club_id`; `Pydantic v2` валідує `HomographyUpdateRequest` (`extra="forbid"`). |
+| 4 | — | Сервіс перевіряє `|det(H)| >= 1e-9` та виконує атомарний `findOneAndUpdate({match_id, version: req.version, deleted_at: null}, {$set: {...}, $inc: {version: 1}})` у `MongoDB.matches`. |
+| 5 | — | `Core Backend API` публікує `HOMOGRAPHY_UPDATED` у `Redis Streams` (`XADD`) для `CV Engine` і оновлює метрику `Prometheus`. |
+| 6 | Оператор бачить оновлену сітку на 2D-радарі. | Сервер повертає `HTTP 200 OK` (`HomographyUpdateResponse`); клієнт оновлює `version` у `SQLite.local_matches`. |
+
+- **Postconditions:** у `MongoDB.matches` збережено нову матрицю й `version := version + 1`; `CV Engine` застосував `H[0..8]` (похибка `<= 0.5 м`); оновлено `SQLite.local_matches`.
+- **Alternative Flow `AF-01A` (Старт: Крок 4 -> Повернення: Крок 1):** конкурентна зміна іншим оператором -> `findOneAndUpdate` не знаходить `version` -> `HTTP 409 Conflict` (`RFC 7807`) -> клієнт оновлює метадані матчу й оператор повторює збереження.
+- **Alternative Flow `AF-01B` (Старт: Крок 4 -> Повернення: Крок 1):** колінеарні точки (`|det(H)| < 1e-9`) -> `HTTP 400 Bad Request` (`RFC 7807`) без запису в БД -> оператор коригує опорні точки.
+- **Exception Flow `EF-01A` (Збій `Redis Streams` після запису в `MongoDB`):** 3 спроби `XADD` із `exponential backoff` (200 / 500 / 1000 мс) неуспішні -> компенсуючий **Rollback** у `MongoDB.matches` до `prev_homography_matrix`, інкремент `redis_publish_errors`, відповідь `HTTP 500` (`RFC 7807`) і повідомлення користувачу про скасування змін.
+
+### Специфікація UC-02: Фіксувати тактичну подію, синхронізувати офлайн-буфер та отримати рекомендацію LLM
+
+- **Первинний Актор:** Оператор-аналітик / Тренерський штаб | **Вторинні Актори:** `Ollama`, `Prometheus`
+- **Preconditions (Продуктові):** активні `JWT RS256` (`OPERATOR`, `COACH`), матч у статусі `LIVE`, відкрито панель тактичних маркерів.
+- **Preconditions (Технічні):** ініціалізовано `SQLite / Room` (`idx_offline_sync`), у `MongoDB.telemetry_frames` є `>= 1` кадр за останні 60 с, активний індекс `{event_uuid: 1}`, `Ollama` завантажив 4-bit модель (`VRAM <= 8 ГБ`), `CB_State = CLOSED`, активна `WSS`-сесія тренера.
+
+| Крок | Дія Актора | Реакція та відповідь системи |
+| :--- | :--- | :--- |
+| 1 | Оператор фіксує ручну тактичну подію (`MANUAL_PRESSING`, `HIGH`). | `Mobile Client` генерує `event_uuid (UUID v4)` та зберігає запис у `SQLite.offline_events_queue` зі статусом `sync_status := 'PENDING'`. |
+| 2 | Продовжує роботу без блокування UI. | `SyncWorker` вибирає до 500 записів (`idx_offline_sync`), конвертує `Unix ms` -> `ISO 8601` і надсилає `HTTPS POST /api/v1/matches/{match_id}/events/sync`. |
+| 3 | — | `Nginx` (`TLS 1.3`, `1 MB`, `Rate Limiting`), `JWT Auth & RBAC Guard` (`OPERATOR`, `club_id`) і `Pydantic v2` (`1..500`, regex `ball_zone`) валідують пакет. |
+| 4 | — | `Offline Sync Service` звіряє кожен `event_uuid` за індексом `{event_uuid: 1}`, вставляє нові записи в `MongoDB.tactical_events` і повертає `HTTP 200 OK` (`synced_uuids`, `duplicate_uuids`). |
+| 5 | — | Клієнт переводить записи в `SQLite` у `SYNCED`; сервер асинхронно запускає `Tactical LLM Orchestrator` без блокування 30 FPS. |
+| 6 | — | Оркестратор читає 60 с вікно з `telemetry_frames` (`{match_id: 1, timestamp: -1}`) і викликає `Ollama Async Client` (`Timeout_Ms := 5000`, `TTFT <= 800 мс`). |
+| 7 | Тренер читає рекомендацію на 2D-радарі. | Документ (`COMPLETED`, `ttft_ms`, `total_latency_ms`) зберігається в `MongoDB.tactical_recommendations` і транслюється в `WSS` (`API-WS-01`); клієнт кешує пораду в `SQLite`. |
+
+- **Postconditions:** подія збережена в `MongoDB.tactical_events`, статус у `SQLite` — `SYNCED`, рекомендація (`COMPLETED`) збережена на сервері та закешована на клієнті.
+- **Alternative Flow `AF-02A` (Старт: Крок 4 -> Повернення: Крок 5):** повторна відправка вже існуючого `event_uuid` -> дедуплікація у `duplicate_uuids`, `HTTP 200 OK` без повторного виклику LLM.
+- **Alternative Flow `AF-02B` (Старт: Крок 4 -> Повернення: Крок 1):** `match_id` не існує або `FINISHED` -> `HTTP 404/400` (`RFC 7807`), переведення записів у `SQLite` у статус `FAILED` для припинення ретраїв.
+- **Exception Flow `EF-02A` (Втрата Wi-Fi на Кроці 2):** запис лишається в `SQLite` (`PENDING`, `retry_count := retry_count + 1`), UI показує банер «Офлайн-режим»; після відновлення мережі `WorkManager` автоматично вивантажує чергу FIFO за `<= 3 с`.
+- **Exception Flow `EF-02B` (Таймаут `Ollama > 5000 мс` або `CB_State = OPEN`):** примусове закриття запиту, `CB_Failures := CB_Failures + 1` (`>= 3` -> `OPEN` на 30 с), формування `Fallback_Rule_Advice`, запис зі статусом `FALLBACK_TIMEOUT` і розсилка у `WSS` без втрати кадрів (`0 dropped frames`).
+
+---
+
+## 2.7. Проєктування моделей даних (ERD / NoSQL Schema) та логіки критичних вузлів
 
 ### Документна модель даних MongoDB 7.0 (NoSQL Document Schema)
 
@@ -290,40 +409,18 @@ erDiagram
 
 ### Специфікація сутностей та план індексування
 
-| Колекція / Таблиця | Ключові поля та обмеження | План індексування (2026) | Призначення індексу та трасування вимог |
+| Колекція / Таблиця | Ключові поля та обмеження | План індексування (2026) | Призначення індексу та вплив на Latency |
 | :--- | :--- | :--- | :--- |
-| `users` | `user_id` (UUID), `username` (UNIQUE), `role` (`OPERATOR`/`COACH`), `deleted_at` | B-Tree Unique: `{username: 1}`, `{user_id: 1}` | Перевірка RBAC і `JWT` за O(log N) ([SRS-FUN-08](./srs.md#srs-fun-08), [SRS-NFR-SEC-01](./srs.md#srs-nfr-sec-01)) |
-| `matches` | `match_id` (UUID), `homography_matrix` (9x Float64), `version` (Optimistic Lock), `deleted_at` | B-Tree Unique: `{match_id: 1}`; Partial: `{status: 1}` (`deleted_at: null`) | Оновлення гомографії без колізій ([SRS-FUN-04](./srs.md#srs-fun-04)) |
-| `telemetry_frames` | Time-Series (`timeField: timestamp`, `metaField: match_id`), `players[1..22]` | Clustered Compound: `{match_id: 1, timestamp: -1}`; TTL 90 діб | Запис >= 300 RPS і вибірка 60 с вікна LLM < 15 мс ([SRS-NFR-PERF-02](./srs.md#srs-nfr-perf-02), [SRS-NFR-SEC-02](./srs.md#srs-nfr-sec-02)) |
-| `tactical_events` | `event_uuid` (UUID UNIQUE), `match_id` (REF), `event_type`, `severity`, `occurred_at` | B-Tree Unique: `{event_uuid: 1}`; Compound: `{match_id: 1, occurred_at: -1}` | Ідемпотентна дедуплікація офлайн-синхронізації ([SRS-FUN-10](./srs.md#srs-fun-10)) |
-| `tactical_recommendations` | `recommendation_id` (UUID), `trigger_event_uuid`, `status`, `ttft_ms`, `total_latency_ms` | B-Tree Unique: `{recommendation_id: 1}`; Compound: `{match_id: 1, created_at: -1}` | Стрічка порад тренера й аудит TTFT ([SRS-FUN-07](./srs.md#srs-fun-07), [SRS-NFR-PERF-03](./srs.md#srs-nfr-perf-03)) |
-| `offline_events_queue` (SQLite) | `event_uuid` (PK), `match_id` (FK), `sync_status`, `retry_count`, `occurred_at` | B-Tree: `idx_offline_sync (sync_status, occurred_at ASC)` | FIFO-ресинхронізація за <= 3 с ([SRS-NFR-REL-01](./srs.md#srs-nfr-rel-01)) |
+| `users` | `user_id` (UUID), `username` (UNIQUE), `role`, `deleted_at` | B-Tree Unique: `{username: 1}`, `{user_id: 1}` | Перевірка RBAC і `JWT` за O(log N) (`< 2 мс`) |
+| `matches` | `match_id` (UUID), `homography_matrix` (9x Float64), `version`, `deleted_at` | B-Tree Unique: `{match_id: 1}`; Partial: `{status: 1}` (`deleted_at: null`) | Оновлення гомографії без колізій (`HTTP 409`) |
+| `telemetry_frames` | Time-Series (`timeField: timestamp`, `metaField: match_id`), `players[1..22]` | Clustered Compound: `{match_id: 1, timestamp: -1}`; TTL 90 діб | Запис `>= 300 RPS` і вибірка 60 с вікна LLM `< 15 мс` |
+| `tactical_events` | `event_uuid` (UUID UNIQUE), `match_id`, `event_type`, `severity`, `occurred_at` | B-Tree Unique: `{event_uuid: 1}`; Compound: `{match_id: 1, occurred_at: -1}` | Ідемпотентна дедуплікація офлайн-синхронізації |
+| `tactical_recommendations` | `recommendation_id` (UUID), `trigger_event_uuid`, `status`, `ttft_ms` | B-Tree Unique: `{recommendation_id: 1}`; Compound: `{match_id: 1, created_at: -1}` | Пагінована стрічка порад і аудит TTFT |
+| `offline_events_queue` (SQLite) | `event_uuid` (PK), `match_id` (FK), `sync_status`, `retry_count`, `occurred_at` | B-Tree: `idx_offline_sync (sync_status, occurred_at ASC)` | FIFO-ресинхронізація за `<= 3 с` |
 
----
+### Моделювання логіки критичних вузлів системи (Нормоконтроль ДСТУ)
 
-## 2.5. Специфікація міжсервісних контрактів (API)
-
-Інтерфейс RESTful-взаємодії між контейнерами `Mobile Client` (`Kotlin`, `Jetpack Compose`) та `Core Backend API` (`FastAPI`) через `Nginx Reverse Proxy` (`TLS 1.3`) специфіковано за підходом API-First у стандарті **OpenAPI 3.0.3 (YAML)**.
-
-Деталізовану специфікацію ендпоінтів, схем валідації, `JWT Bearer` (`RS256`) та стандартизованої обробки помилок `RFC 7807` (`400`, `401`, `403`, `404`, `409`, `429`, `500`) зафіксовано у файлі [openapi.yaml](./api/openapi.yaml):
-- `PUT /api/v1/matches/{match_id}/homography` — оновлення матриці гомографії 3x3 (рівно 9 коефіцієнтів) з оптимістичним блокуванням за полем `version` ([SRS-FUN-04](./srs.md#srs-fun-04), [SRS-FUN-08](./srs.md#srs-fun-08)).
-- `POST /api/v1/matches/{match_id}/events/sync` — пакетна ідемпотентна синхронізація від 1 до 500 офлайн-подій із Android `SQLite` за ключем `event_uuid` ([SRS-FUN-10](./srs.md#srs-fun-10), [SRS-NFR-REL-01](./srs.md#srs-nfr-rel-01)).
-- `GET /api/v1/matches/{match_id}/recommendations` — отримання хронологічної стрічки рекомендацій локальної LLM із фільтрацією за `status` ([SRS-FUN-07](./srs.md#srs-fun-07), [SRS-FUN-09](./srs.md#srs-fun-09)).
-
----
-
-## 2.6. Моделювання логіки критичних вузлів
-
-Блок-схеми алгоритмів оформлено відповідно до вимог академічного нормоконтролю ДСТУ: оператор присвоювання `:=`, булеві оператори `AND`, `OR`, `NOT` великими літерами та математичні індекси колекцій (`Detections[i]`, `Players[k]`, `Frames[0..M-1]`, `Events[i]`).
-
-### Алгоритм 1: Обробка відеокадру, проєкція гомографії та детекція аномалії (`CV Engine Service`)
-
-Реалізує вимоги [SRS-FUN-01](./srs.md#srs-fun-01)–[SRS-FUN-04](./srs.md#srs-fun-04), [SRS-NFR-PERF-01](./srs.md#srs-nfr-perf-01), [SRS-NFR-SEC-02](./srs.md#srs-nfr-sec-02) та публікацію в `Redis Streams` за [ADR-001](./adr/0001-choice-of-technology.md):
-1. `[Термінатор/Початок]` -> `[Дані: Ввід]` `Raw_Frame`, `H[0..8]`, `Match_ID`, `Frame_Num`.
-2. `[Рішення]` `Raw_Frame = NULL OR det(H) = 0`: за істинності `Dropped_Count := Dropped_Count + 1`, `Status := FRAME_SKIPPED`.
-3. `[Процес]` `Detections := YOLOv8_Detect(Raw_Frame)`, `N := Length(Detections)`, `i := 0`, `k := 0`, `Players := []`.
-4. `[Рішення]` цикл `i < N` з фільтром `Detections[i].conf >= 0.50 AND Detections[i].cls != UNKNOWN`, проєкцією гомографії та знеособленим `Track_ID`.
-5. `[Процес + Рішення]` обчислення `Line_Gap_M`, `Compactness_M`, `Ball_Zone`; перевірка `Line_Gap_M > 18.0 OR Compactness_M > 38.0`; публікація в `Redis Streams` у межах `NOT Published AND Attempt < 3`.
+#### Алгоритм 1: Обробка відеокадру, проєкція гомографії та детекція аномалії (`CV Engine Service`)
 
 ```mermaid
 graph TD
@@ -355,13 +452,7 @@ graph TD
     A1_OUT --> A1_END(["Кінець"])
 ```
 
-### Алгоритм 2: Асинхронна оркестрація локального інференсу LLM із `Circuit Breaker` (`Tactical LLM Orchestrator`)
-
-Реалізує вимоги [SRS-FUN-07](./srs.md#srs-fun-07) та [SRS-NFR-PERF-03](./srs.md#srs-nfr-perf-03) із захистом від перевантаження GPU та таймаутом `Timeout_Ms := 5000`:
-1. `[Термінатор/Початок]` -> `[Дані: Ввід]` `Match_ID`, `Trigger_Event_UUID`, `CB_State`, `CB_Failures`, `CB_Opened_At`.
-2. `[Рішення]` перевірка `Circuit Breaker`: `CB_State = OPEN AND (Now_Ms - CB_Opened_At) < 30000` (миттєвий `FALLBACK_TIMEOUT`).
-3. `[Процес + Рішення]` вибірка 60-секундного вікна `Frames := Mongo_Query_Window(Match_ID, 60)` і перевірка `M = 0 OR Frames = NULL`.
-4. `[Процес + Рішення]` виклик `Ollama_Generate_Async(Prompt_JSON, Timeout_Ms)`, перевірка `Resp.error = NULL AND Resp.text != EMPTY AND Total_Ms <= Timeout_Ms`, оновлення лічильника `CB_Failures` (`CB_Failures >= 3` -> `CB_State := OPEN`), запис у `MongoDB` і розсилка у `WebSocket Connection Hub`.
+#### Алгоритм 2: Асинхронна оркестрація локального інференсу LLM із `Circuit Breaker` (`Tactical LLM Orchestrator`)
 
 ```mermaid
 graph TD
@@ -375,7 +466,7 @@ graph TD
     A2_EMPTY -- "Ні" --> A2_CALL["Prompt_JSON := Aggregate_Context(Frames[0..M-1], Trigger_Event_UUID)<br/>Start_Ms := Now_Ms<br/>Resp := Ollama_Generate_Async(Prompt_JSON, Timeout_Ms)<br/>Total_Ms := Now_Ms - Start_Ms; TTFT_Ms := Resp.ttft_ms"]
     A2_CALL --> A2_OK{"Resp.error = NULL AND Resp.text != EMPTY AND Total_Ms <= Timeout_Ms?"}
     A2_OK -- "Так" --> A2_SUCC["Status := COMPLETED<br/>Rec_Text := Sanitize(Resp.text)<br/>CB_Failures := 0; CB_State := CLOSED"]
-    A2_OK -- "Ні" --> A2_FAIL["CB_Failures:= CB_Failures + 1<br/>Status := FALLBACK_TIMEOUT<br/>Rec_Text := Fallback_Rule_Advice(Trigger_Event_UUID)"]
+    A2_OK -- "Ні" --> A2_FAIL["CB_Failures := CB_Failures + 1<br/>Status := FALLBACK_TIMEOUT<br/>Rec_Text := Fallback_Rule_Advice(Trigger_Event_UUID)"]
     A2_FAIL --> A2_TRIP{"CB_Failures >= 3?"}
     A2_TRIP -- "Так" --> A2_OPEN["CB_State := OPEN<br/>CB_Opened_At := Now_Ms"]
     A2_TRIP -- "Ні" --> A2_SAVE["Mongo_Insert_Recommendation(Rec_ID, Match_ID, Trigger_Event_UUID, Status, Rec_Text, TTFT_Ms, Total_Ms)"]
@@ -388,12 +479,7 @@ graph TD
     A2_OUT --> A2_END(["Кінець"])
 ```
 
-### Алгоритм 3: Ідемпотентна пакетна синхронізація офлайн-подій із Android `SQLite` (`Offline Sync Service`)
-
-Реалізує ендпоінт `POST /api/v1/matches/{match_id}/events/sync` ([openapi.yaml](./api/openapi.yaml)) та вимоги [SRS-FUN-10](./srs.md#srs-fun-10) і [SRS-NFR-REL-01](./srs.md#srs-nfr-rel-01):
-1. `[Термінатор/Початок]` -> `[Дані: Ввід]` `Match_ID`, `Events[0..N-1]`, `N`.
-2. `[Рішення]` перевірка меж контракту `N < 1 OR N > 500 OR NOT Match_Exists(Match_ID)` із формуванням `RFC 7807` (`400`/`404`).
-3. `[Рішення]` цикл `i < N`: перевірка дубліката `Mongo_Exists_Event(Events[i].event_uuid) = TRUE`; для нових подій запис у межах `NOT Written AND Attempt < 3` із захистом від зациклення.
+#### Алгоритм 3: Ідемпотентна пакетна синхронізація офлайн-подій із Android `SQLite` (`Offline Sync Service`)
 
 ```mermaid
 graph TD
@@ -424,19 +510,27 @@ graph TD
 
 ---
 
-## 2.7. Інтеграційний аудит та верифікація цілісності доменів
+## 2.8. Інтеграційний аудит та висновок про готовність архітектури до реалізації
 
 ### Production Readiness Report
 
-**Статус аудиту:** `APPROVED — READY FOR IMPLEMENTATION`  
-**Критичні блокери (Showstoppers):** `0`  
-**Консистентність типів та інваріантів:** `100%`
+- **Статус аудиту:** `APPROVED — READY FOR IMPLEMENTATION`
+- **Критичні блокери (Showstoppers):** `0`
+- **Консистентність типів та інваріантів:** `100%`
 
 | Перевірений контур | Перехресна верифікація типів та інваріантів | Статус |
 | :--- | :--- | :--- |
-| **API <-> MongoDB (`matches`)** | `PUT /matches/{match_id}/homography`: `match_id (UUID)`, `homography_matrix (9x Float64)`, `field_length_m (90..120)`, `field_width_m (45..90)`, `version (Int32 Optimistic Lock, HTTP 409)` повністю збігаються | OK |
-| **API <-> MongoDB / SQLite (`events`)** | `POST /matches/{match_id}/events/sync`: `event_uuid (UUID UNIQUE / TEXT PK)`, ENUM `EventType`/`EventSource`/`EventSeverity` ідентичні; детермінований мапінг `SQLite (Unix ms + payload_json)` -> `OpenAPI (ISO 8601 + EventMetrics)` | OK |
-| **API <-> MongoDB / SQLite (`recommendations`)** | `GET /matches/{match_id}/recommendations`: `recommendation_id`, `trigger_event_uuid`, ENUM `RecommendationStatus (PENDING / COMPLETED / FALLBACK_TIMEOUT)`, `ttft_ms`, `total_latency_ms` повністю узгоджені | OK |
-| **Logic <-> API / Data (Алгоритми 1–3)** | `H[0..8]` відповідає `homography_matrix`; `Frames[0..M-1]` використовує Time-Series індекс `{match_id: 1, timestamp: -1}`; межа пакету `N < 1 OR N > 500` узгоджена з `minItems: 1 / maxItems: 500`; статуси `FALLBACK_TIMEOUT` і `RFC 7807` уніфіковані | OK |
+| **API <-> MongoDB (`matches`)** | `PUT /matches/{match_id}/homography`: `match_id (UUID)`, `homography_matrix (9x Float64)`, `field_length_m (90..120)`, `field_width_m (45..90)`, `version (Int32 Optimistic Lock, HTTP 409)` | OK |
+| **API <-> MongoDB / SQLite (`events`)** | `POST /matches/{match_id}/events/sync`: `event_uuid (UUID UNIQUE / TEXT PK)`, ENUM `EventType`/`EventSource`/`EventSeverity`; детермінований мапінг `SQLite (Unix ms + payload_json)` -> `OpenAPI (ISO 8601 + EventMetrics)` | OK |
+| **API <-> MongoDB / SQLite (`recommendations`)** | `GET /matches/{match_id}/recommendations`: `recommendation_id`, `trigger_event_uuid`, `RecommendationStatus`, `ttft_ms`, `total_latency_ms`, пагінація `limit (1..100)` + `offset (>= 0)` | OK |
+| **Use Cases & Logic <-> API / Data** | `UC-01`/`UC-02` (Rollback + Circuit Breaker) та Алгоритми 1–3 (`H[0..8]`, `N < 1 OR N > 500`, `FALLBACK_TIMEOUT`, `RFC 7807`) повністю узгоджені | OK |
 
-**Висновок:** архітектурні специфікації Розділу 2 (C4, ADR-001, моделі даних, OpenAPI 3.0.3 та критичні алгоритми) не містять інтеграційних конфліктів і готові до етапу програмної реалізації (Розділ 3).
+---
+
+## Висновки до розділу 2
+
+У другому розділі сформовано та верифіковано повний архітектурно-проєктний контур системи підтримки футбольних тактичних рішень у реальному часі (Tactical DSS). Обґрунтовано вибір гібридного макро-стилю **Edge Event-Driven Container Architecture + Offline-First**, зафіксовано архітектурне рішення `ADR-001` щодо брокера `Redis Streams` (`~30–60 МБ RAM`, `p95 < 2 мс`) та побудовано багаторівневі діаграми `C4 Model` (Levels 1–3), які ізолюють відеоконвеєр (`YOLOv8`, 30 FPS) від асинхронного інференсу локальної LLM (`Ollama`) у межах `VRAM <= 8 ГБ`.
+
+На мікрорівні деталізовано будову `Core Backend API` (`FastAPI`, `Clean Architecture`) із розділенням на шари `Inbound`, `Core` та `Outbound`, специфіковано контур безпеки **Application Security** відповідно до `OWASP API Top 10` (`Argon2id`, `JWT RS256`, `RBAC`, `Pydantic v2 extra="forbid"`, захист від `BOLA/IDOR` і `NoSQL Injection`, `Android Keystore`, `Docker Secrets`), а також задокументовано карту маршрутів, `Data Flows` і контракт `OpenAPI 3.0.3`. Поведінкові межі системи зафіксовано за допомогою UML Use Case діаграми у StarUML і транзакційних матриць `UC-01` та `UC-02` із механізмами Rollback та `Circuit Breaker`.
+
+Спроєктований гібридний шар даних (`MongoDB 7.0` Time-Series + `SQLite / Room` у 3NF), три математично формалізовані алгоритми критичних вузлів за стандартом нормоконтролю ДСТУ та інтеграційний аудит (`Production Readiness Report`, 0 критичних блокерів) підтверджують 100% готовність архітектурної специфікації до програмної реалізації у Розділі 3.

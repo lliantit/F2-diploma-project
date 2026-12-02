@@ -1,0 +1,45 @@
+name: Docs Quality Gate
+
+on:
+  pull_request:
+    branches:
+      - main
+      - master
+    paths:
+      - "docs/**"
+      - ".markdownlint.json"
+      - ".github/workflows/docs-linter.yml"
+  push:
+    branches:
+      - main
+      - master
+      - "feature/**"
+    paths:
+      - "docs/**"
+      - ".markdownlint.json"
+      - ".github/workflows/docs-linter.yml"
+  workflow_dispatch:
+
+jobs:
+  markdown-and-style-lint:
+    name: Markdown & Academic Terminology Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run markdownlint on docs/
+        uses: DavidAnson/markdownlint-cli2-action@v25
+        with:
+          config: ".markdownlint.json"
+          globs: "docs/**/*.md"
+
+      - name: Check prohibited slang and Cyrillic IT transliterations
+        shell: bash
+        run: |
+          PATTERN='інтуїтивно зрозумілий|крутий інтерфейс|зручний модуль|юскейс|свагер|рест апі|джейсон|маркдаун'
+          if grep -rnEi "$PATTERN" docs/ --include="*.md"; then
+            echo "::error::Виявлено неакадемічний сленг або кириличну транслітерацію ІТ-термінів у docs/."
+            exit 1
+          fi
+          echo "Academic terminology check passed."

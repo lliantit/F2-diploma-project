@@ -124,6 +124,15 @@ paths:
             minimum: 1
             maximum: 100
             default: 20
+        - name: offset
+          in: query
+          required: false
+          description: Зміщення для пагінації списку рекомендацій
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            default: 0
       responses:
         '200':
           description: Список тактичних рекомендацій успішно отримано
